@@ -306,6 +306,7 @@ def _parse_args() -> argparse.Namespace:
         "--in-order", choices=("true", "false"), default="true"
     )
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--offload-num-batches", type=int)
     return parser.parse_args()
 
 
@@ -393,6 +394,7 @@ def main() -> int:
                 ],
                 shuffle=False,
                 seed=73,
+                offload_num_batches=args.offload_num_batches,
                 shard_kwargs=ShardConfig(shard_strategy="pad_last"),
             )
         loader_options: dict[str, Any] = {
@@ -441,7 +443,9 @@ def main() -> int:
         resume_from = (
             None
             if args.checkpoint is None
-            else ResumeCheckpointConfig(resume_from=str(args.checkpoint))
+            else ResumeCheckpointConfig(
+                resume_from=str(args.checkpoint),
+            )
         )
         whole_epoch = args.scenario in {
             "resume",

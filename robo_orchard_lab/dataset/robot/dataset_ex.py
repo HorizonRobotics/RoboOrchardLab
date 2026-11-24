@@ -507,6 +507,11 @@ class DataLoader(TorchDataLoader):
 
         Active iterators are rejected; a kept persistent pool is closed so
         its worker dataset copies cannot retain the old position.
+
+        For a supported DictIterableDataset, skip the saved worker prefixes
+        without reading historical payloads. Sample prefetch and offload
+        restart buffers with unknown recovery accuracy. Otherwise replay
+        batches. Keep the data and iteration configuration unchanged.
         """
         self._resume_runtime.load_state_dict(self, state)
 
@@ -1236,12 +1241,7 @@ class IterableWithLenDataset(
         context = getattr(self, "_parent_skip_context", None)
         if context is not None:
             return self._create_iterator(context, consume_skip=False)
-        offsets = getattr(self, "_resume_worker_offsets", None)
-        self._resume_worker_offsets = None
-        worker = torch.utils.data.get_worker_info()
-        worker_id = worker.id if worker else 0
-        offset = offsets[worker_id] if offsets else 0
-        return self.create_iterator(skip_n_items=offset)
+        return self.create_iterator(skip_n_items=0)
 
     def create_iterator(self, *, skip_n_items: int = 0) -> Iterator[Any]:
         """Create one worker-local iterator starting after native yields.
@@ -1301,14 +1301,28 @@ class IterableWithLenDataset(
                 shuffle=indice_sampler.shuffle,
                 generator=source_generator,
             )
-        iterator = _wrap_with_prefetch_if_needed(
-            self._iter_impl(indice_sampler, context),
-            shuffle_config=self._shuffle_config,
-            generator=prefetch_generator,
-            batch_loader_kwargs=self.batch_loader_kwargs,
-        )
+        iterator = self._iter_impl(indice_sampler, context)
         primary_exc: BaseException | None = None
         try:
+            # Consume historical indices synchronously. A producer thread
+            # would read ahead before the parent commits the skipped yield.
+            while (
+                context is not None
+                and context.approximate
+                and context.remaining
+            ):
+                try:
+                    next(iterator)
+                except StopIteration:
+                    return
+                # DictIterableDataset commits this shared prefix count.
+                yield _SKIPPED_ITEM
+            iterator = _wrap_with_prefetch_if_needed(
+                iterator,
+                shuffle_config=self._shuffle_config,
+                generator=prefetch_generator,
+                batch_loader_kwargs=self.batch_loader_kwargs,
+            )
             for item in iterator:
                 if context is not None and context.remaining:
                     if consume_skip:
@@ -1351,45 +1365,6 @@ class IterableWithLenDataset(
             self._prepare_torch_indices(sampler),
             prefetch_generator,
         )
-
-    def _iter_prepared_indices(
-        self,
-        indices: IndiceTable,
-        prefetch_generator: torch.Generator | np.random.Generator | None,
-    ) -> Iterator[Any]:
-        """Read a finite plan already sharded, shuffled and resampled.
-
-        The finite view reaches the sample reader before prefetching. The
-        ordinary sample prefetcher and optional inner loader retain their
-        batching responsibilities; no worker sharding or sampling is repeated.
-        """
-        prepared = IterableWithLenDataset(
-            dataset=self.dataset,
-            indices=indices,
-            generator=prefetch_generator,
-        )
-        prepared._prepared_indices = True
-        prepared._shuffle_config = self._shuffle_config
-        iterator = (
-            iter(prepared)
-            if self.batch_loader_kwargs is None
-            else iter(
-                TorchDataLoader(
-                    prepared,
-                    num_workers=0,
-                    generator=torch.Generator().manual_seed(0),
-                    **self.batch_loader_kwargs.to_dict(),
-                )
-            )
-        )
-        primary_exc: BaseException | None = None
-        try:
-            yield from iterator
-        except BaseException as exc:
-            primary_exc = exc
-            raise
-        finally:
-            close_iterators_best_effort([iterator], primary_exc=primary_exc)
 
     @property
     def total_iterator_length(self) -> int:
@@ -1585,6 +1560,7 @@ class IterableWithLenDataset(
             resample_ratio=self.resample_ratio,
         )
         sample_view._parent_skip_context = context
+        sample_view._prepared_indices = self._prepared_indices
         loader_kwargs = batch_loader_kwargs.to_dict()
         if context is not None:
             collate_fn = loader_kwargs.get("collate_fn")
@@ -2773,8 +2749,12 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         self._resume_worker_offsets = None
         worker = torch.utils.data.get_worker_info()
         worker_id = worker.id if worker else 0
-        offset = offsets[worker_id] if offsets else 0
-        return self.create_iterator(skip_n_items=offset)
+        context = offsets[worker_id] if offsets else None
+        if context is not None and context.approximate:
+            return self._create_iterator(context)
+        return self.create_iterator(
+            skip_n_items=context.remaining if context is not None else 0
+        )
 
     def create_iterator(self, *, skip_n_items: int = 0) -> Iterator[Any]:
         """Create one worker-local mixture iterator after native yields.
@@ -3053,6 +3033,7 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         resample_ratio: float,
         expected_rows: int,
         skip_context: _IterationSkip | None = None,
+        lazy_reader: _LazyItemReader | None = None,
     ) -> Iterator[Any]:
         """Iterate one materialized item and close its resources.
 
@@ -3068,6 +3049,8 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
             resample_ratio (float): Validated ratio forwarded to the child
                 iterable.
             expected_rows (int): Logical rows derived from item metadata.
+            skip_context: Shared historical-output count, if recovering.
+            lazy_reader: Deferred selected view for index-only recovery.
 
         Yields:
             Any: Samples or dataset-side batches from the child iterable.
@@ -3081,9 +3064,12 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         dataset_iter: Iterator[Any] | None = None
         primary_exc: BaseException | None = None
         try:
-            dataset_with_indices = data_item.create_dataset(
-                shard_config=self.shard_kwargs
-            )
+            if lazy_reader is not None:
+                dataset_with_indices = DatasetWithIndices(lazy_reader)
+            else:
+                dataset_with_indices = data_item.create_dataset(
+                    shard_config=self.shard_kwargs
+                )
             dataset = dataset_with_indices.dataset
             iterable_dataset = dataset_with_indices.to_iterable_dataset(
                 shuffle=self._shuffle,
@@ -3198,16 +3184,32 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
 
         def make_iter(index: int) -> Iterator[Any] | None:
             data_item = self.dataset_items[index]
-            if offload_cursors is None:
+            cursor = (
+                offload_cursors[index] if offload_cursors is not None else None
+            )
+            if cursor is not None and cursor.exhausted:
+                return None
+            reader = None
+            if skip_context is not None and skip_context.approximate:
+                open_view = (
+                    partial(cursor._open_base, data_item, self.shard_kwargs)
+                    if cursor is not None
+                    else partial(
+                        _fresh_config(data_item).create_dataset,
+                        self.shard_kwargs,
+                    )
+                )
+                reader = _LazyItemReader(
+                    open_view, self._get_item_row_num(index)
+                )
+            if cursor is None:
                 return self._iter_dataset_item(
                     data_item,
                     resample_ratio=self._resample_ratios[index],
                     expected_rows=targets[index],
                     skip_context=skip_context,
+                    lazy_reader=reader,
                 )
-            cursor = offload_cursors[index]
-            if cursor.exhausted:
-                return None
             return cursor.iter_segment(
                 data_item,
                 shard_kwargs=self.shard_kwargs,
@@ -3216,6 +3218,8 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
                 batch_loader_kwargs=self.batch_loader_kwargs,
                 resample_ratio=self._resample_ratios[index],
                 expected_rows=targets[index],
+                skip_context=skip_context,
+                lazy_reader=reader,
             )
 
         yield make_iter, offload_cursors, worker_targets
@@ -3361,12 +3365,51 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         )
 
 
+class _LazyItemReader(TorchDataset):
+    """Resolve selected-view positions only when payload reading starts.
+
+    Metadata counting and index sampling can run with this owner unopened.
+    The surrounding item/segment generator closes the physical reader.
+    ``open_view`` uses the existing source selection or offload cache owner.
+    ``rows`` comes from the mixture's cached selected/sharded row count.
+    """
+
+    def __init__(self, open_view: Callable[[], DatasetWithIndices], rows: int):
+        self._open_view = open_view
+        self.rows = rows
+        self._view: DatasetWithIndices | None = None
+
+    def __len__(self):
+        return self.rows
+
+    @property
+    def view(self) -> DatasetWithIndices:
+        if self._view is None:
+            self._view = self._open_view()
+            _validate_dataset_item_rows(len(self._view), self.rows)
+        return self._view
+
+    def __getitem__(self, index):
+        return self.view[index]
+
+    def __getitems__(self, indices):
+        view = self.view
+        if hasattr(view.dataset, "__getitems__"):
+            return view.__getitems__(indices)
+        return (view[index] for index in indices)
+
+    def close(self):
+        if self._view is not None:
+            close_iterators_best_effort([self._view.dataset])
+            self._view = None
+
+
 @dataclass(slots=True)
 class _OffloadCursor:
     """Read finite segments of one item in one worker/mixture iteration.
 
-    Construction and ``iter_segment`` calls are lazy: only advancing the
-    returned generator opens a reader and prepares the full logical plan.
+    Construction and ``iter_segment`` calls are lazy. Advancing prepares the
+    logical plan; index recovery defers payload opening until its first read.
     Between segments this owner retains only paths, scalars and the reservoir
     RNG. Readers, tables and prefetch buffers belong to the segment generator.
     Shared base files outlive this cursor; the mixture owns private-directory
@@ -3410,6 +3453,8 @@ class _OffloadCursor:
         batch_loader_kwargs: BatchLoaderConfig | None,
         resample_ratio: float,
         expected_rows: int,
+        skip_context: _IterationSkip | None = None,
+        lazy_reader: _LazyItemReader | None = None,
     ) -> Iterator[Any]:
         """Read the next segment and commit only after EOF and cleanup.
 
@@ -3435,6 +3480,8 @@ class _OffloadCursor:
                 and collation policy, or sample-level reading when ``None``.
             resample_ratio (float): Original logical row multiplier.
             expected_rows (int): Global item target before worker allocation.
+            skip_context: Shared historical-output count, if recovering.
+            lazy_reader: Deferred selected view for index-only recovery.
 
         Yields:
             Any: Samples or dataset-side batches from this finite segment.
@@ -3448,7 +3495,12 @@ class _OffloadCursor:
         primary_exc: BaseException | None = None
         try:
             if not self.initialized:
-                dataset_with_indices = self._open_base(data_item, shard_kwargs)
+                if lazy_reader is not None:
+                    dataset_with_indices = DatasetWithIndices(lazy_reader)
+                else:
+                    dataset_with_indices = self._open_base(
+                        data_item, shard_kwargs
+                    )
                 dataset = dataset_with_indices.dataset
                 iterable_dataset = dataset_with_indices.to_iterable_dataset(
                     shuffle=shuffle,
@@ -3475,19 +3527,27 @@ class _OffloadCursor:
                 self.initialized = True
             else:
                 # Stored indices already contain original selected row anchors.
-                dataset = _fresh_config(data_item)._create_dataset()
-                iterable_dataset = IterableWithLenDataset(
-                    dataset=dataset,
-                    indices=IndiceTable([]),
-                    shuffle=shuffle,
-                    batch_loader_kwargs=batch_loader_kwargs,
+                # With a lazy reader they address its selected view instead.
+                dataset = (
+                    lazy_reader
+                    if lazy_reader is not None
+                    else _fresh_config(data_item)._create_dataset()
                 )
             end = self.cursor + self.next_segment_rows
             plan = IndiceTable(self.plan_path)
             segment = plan.take(slice(self.cursor, end))
-            dataset_iter = iterable_dataset._iter_prepared_indices(
-                segment, self.prefetch_generator
+            prepared = IterableWithLenDataset(
+                dataset=dataset,
+                indices=segment,
+                generator=self.prefetch_generator,
+                batch_loader_kwargs=batch_loader_kwargs,
             )
+            # The stored plan already owns sharding, shuffle and resampling.
+            # Only sample prefetch and optional batching remain to be applied.
+            prepared._prepared_indices = True
+            prepared._shuffle_config = shuffle
+            prepared._parent_skip_context = skip_context
+            dataset_iter = iter(prepared)
             batch_size = (
                 batch_loader_kwargs.batch_size
                 if batch_loader_kwargs is not None

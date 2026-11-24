@@ -209,13 +209,24 @@ print(
 #
 # For a seed-managed ``DictIterableDataset`` in the Lab ``DataLoader``, each
 # worker can skip its consumed prefix without reading old samples when the
-# data and iteration configuration can be reconstructed. Offload, sample
-# prefetch, explicit dataset generators and other unsupported configurations
-# instead replay data; recovery may repeat or omit samples. Both
+# data and iteration configuration can be reconstructed. Explicit dataset
+# generators and other unsupported configurations replay data; recovery may
+# repeat or omit samples. Both
 # ``in_order=True`` and ``False`` are supported, but unordered delivery does
 # not preserve the original cross-worker order. Keep the source data and
 # rank/worker layout fixed. Random transforms, custom generator sharing and
 # persistent workers' random streams are best effort.
+#
+# Offload and sample prefetch automatically use index-only recovery through
+# ``loader.load_state_dict(state)`` and the trainer's default ``checkpoint``
+# mode. The loader replays mixture decisions and index plans up to each worker's
+# consumed count before opening payload readers. Metadata and temporary
+# index-file I/O can still occur. Source row counts must be available through
+# the item's metadata API. Prefetch buffers restart at the suffix, so sample
+# order and boundary coverage can differ; recovery accuracy stays unknown.
+# Saved data and worker layouts must match. Existing batch-replay snapshots
+# also use this fast path when they contain usable worker counts and seed;
+# missing or incompatible worker metadata retains warned batch replay.
 #
 # Custom mixture strategies also require an explicit epoch-replay declaration
 # and matching serialized strategy configuration before worker-prefix recovery

@@ -95,12 +95,16 @@ class TrainerProgressState(AcceleratorState):
 
     def update_epoch(self) -> None:
         """Increments the epoch and resets epoch-local progress."""
-        self.rank_states = []
         self.epoch_id += 1
-        self.step_id = 0
-        self.micro_step.epoch_step_id = 0
         # With sync_with_dataloader=False, a window can span epochs. Preserve
         # that position; trainer/data checkpoints reject an unfinished window.
+        self.reset_epoch_progress()
+
+    def reset_epoch_progress(self) -> None:
+        """Reset epoch-local counters and saved data position."""
+        self.rank_states = []
+        self.step_id = 0
+        self.micro_step.epoch_step_id = 0
 
     def is_training_end(
         self, max_step: int | None, max_epoch: int | None

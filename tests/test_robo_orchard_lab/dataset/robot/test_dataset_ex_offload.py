@@ -27,6 +27,7 @@ import time
 import weakref
 from collections import Counter
 from dataclasses import replace
+from itertools import chain, islice
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import ClassVar
@@ -654,11 +655,15 @@ class TestOffloadPlans:
             assert list(plan) == reference_reader.reads
             actual = []
             for start in range(0, len(plan), 8):
-                part = list(
-                    iterable._iter_prepared_indices(
-                        plan.take(slice(start, start + 8)), reservoir
-                    )
+                prepared = IterableWithLenDataset(
+                    reader,
+                    indices=plan.take(slice(start, start + 8)),
+                    generator=reservoir,
+                    batch_loader_kwargs=iterable.batch_loader_kwargs,
                 )
+                prepared._prepared_indices = True
+                prepared._shuffle_config = config
+                part = list(prepared)
                 actual.extend(
                     flatten(part)
                     if batched
@@ -1801,17 +1806,18 @@ class TestWeightedAdmission:
     def test_segment_output_mismatch_does_not_commit(
         self, difference, tmp_path, monkeypatch
     ):
-        original = IterableWithLenDataset._iter_prepared_indices
+        original = IterableWithLenDataset._prepare_torch_indices
 
-        def wrong_count(reader, indices, generator):
+        def wrong_count(reader, sampler):
+            indices = original(reader, sampler)
+            if not reader._prepared_indices:
+                return indices
             if difference < 0:
-                indices = indices.take(slice(0, len(indices) - 1))
-            yield from original(reader, indices, generator)
-            if difference > 0:
-                yield {"source": 0, "row": 99}
+                return islice(indices, len(sampler) - 1)
+            return chain(indices, [99])
 
         monkeypatch.setattr(
-            IterableWithLenDataset, "_iter_prepared_indices", wrong_count
+            IterableWithLenDataset, "_prepare_torch_indices", wrong_count
         )
         cursor = _OffloadCursor(
             str(tmp_path), str(tmp_path / "plan.arrow"), 4, 2
@@ -1877,3 +1883,246 @@ class TestWeightedAdmission:
         )
         with dataset._iteration_sources() as (_, _, targets):
             assert targets == [2, 5]
+
+
+class TestIndexResume:
+    @pytest.mark.parametrize(
+        ("offload", "prefetch"), [(None, True), (2, False), (2, True)]
+    )
+    @pytest.mark.parametrize("self_batched", [False, True])
+    @pytest.mark.parametrize("drop_last", [False, True])
+    def test_skipped_prefix_never_opens_payload_readers(
+        self, monkeypatch, tmp_path, offload, prefetch, self_batched, drop_last
+    ):
+        def build():
+            return DataLoader(
+                DictIterableDataset(
+                    [TrackedItem(rows=19, source=i) for i in range(3)],
+                    shuffle=ShuffleConfig(
+                        shuffle=True, chunk_size=2 if prefetch else None
+                    ),
+                    offload_num_batches=offload,
+                    offload_dir=str(tmp_path),
+                    batch_loader_kwargs=(
+                        BatchLoaderConfig(batch_size=3, drop_last=drop_last)
+                        if self_batched
+                        else None
+                    ),
+                    seed=42,
+                ),
+                batch_size=3,
+                drop_last=drop_last,
+            )
+
+        original = build()
+        iterator = iter(original)
+        for _ in range(4):
+            next(iterator)
+        snapshot = original.state_dict()
+        iterator.close()
+        restored = build()
+        restored.load_state_dict(snapshot)
+        assert restored.state_dict()["recovery"]["strategy"] == "index"
+        assert restored.state_dict()["recovery"]["accuracy"] == "unknown"
+
+        contexts = []
+        create_iterator = DictIterableDataset._create_iterator
+        create_reader = TrackedItem._create_dataset
+
+        def observe_context(dataset, context):
+            contexts.append(context)
+            return create_iterator(dataset, context)
+
+        def guarded_reader(item):
+            assert contexts[-1].remaining == 0
+            return create_reader(item)
+
+        monkeypatch.setattr(
+            DictIterableDataset, "_create_iterator", observe_context
+        )
+        monkeypatch.setattr(TrackedItem, "_create_dataset", guarded_reader)
+        remainder = list(restored)
+        assert len(remainder) == len(original) - 4
+        assert restored.state_dict()["delivered_batches"] == len(original)
+        assert contexts[0].remaining == 0
+        assert TrackedReader.live == 0
+
+    @pytest.mark.parametrize("offload", [None, 2])
+    def test_selected_shard_and_partial_segment_restart(
+        self, tmp_path, offload
+    ):
+        anchors = [19, 2, 17, 4, 15, 6, 13, 8, 11, 0, 9, 12]
+        IndiceTable(anchors).save_to_file(str(tmp_path / "selection.arrow"))
+
+        def build():
+            return DataLoader(
+                DictIterableDataset(
+                    [
+                        TrackedItem(
+                            rows=20,
+                            root=str(tmp_path),
+                            split="selection",
+                            num_shards=2,
+                            shard_id=1,
+                        )
+                    ],
+                    offload_num_batches=offload,
+                    offload_dir=str(tmp_path),
+                ),
+                batch_size=1,
+            )
+
+        original = build()
+        expected = [b["row"].item() for b in original]
+        iterator = iter(original)
+        for _ in range(3):
+            next(iterator)
+        snapshot = original.state_dict()
+        iterator.close()
+        restored = build()
+        restored.load_state_dict(snapshot)
+        iterator = iter(restored)
+        assert next(iterator)["row"].item() == expected[3]
+        snapshot2 = restored.state_dict()
+        iterator.close()
+        final = build()
+        final.load_state_dict(snapshot2)
+        assert [b["row"].item() for b in final] == expected[4:]
+        assert TrackedReader.live == 0
+        if offload is not None:
+            for loader in (restored, final):
+                assert loader.dataset.dataset_items[0]._selection_cache is None
+
+    @pytest.mark.parametrize("skip_all", [False, True])
+    def test_fully_skipped_sources_stay_closed(
+        self, monkeypatch, tmp_path, skip_all
+    ):
+        def build():
+            return DataLoader(
+                DictIterableDataset(
+                    [
+                        TrackedItem(rows=2 if i == 0 else 6, source=i)
+                        for i in range(3)
+                    ],
+                    offload_num_batches=2,
+                    offload_dir=str(tmp_path),
+                    max_dataset_concurrency=1,
+                ),
+                batch_size=1,
+            )
+
+        expected = [batch["source"].item() for batch in build()]
+        original = build()
+        iterator = iter(original)
+        skipped = len(expected) if skip_all else 8
+        for _ in range(skipped):
+            next(iterator)
+        snapshot = original.state_dict()
+        iterator.close()
+        create_reader = TrackedItem._create_dataset
+
+        def guarded_reader(item):
+            assert not skip_all
+            assert item.source != 0
+            return create_reader(item)
+
+        monkeypatch.setattr(TrackedItem, "_create_dataset", guarded_reader)
+        restored = build()
+        restored.load_state_dict(snapshot)
+        assert [b["source"].item() for b in restored] == expected[skipped:]
+        assert TrackedReader.live == 0
+
+    @pytest.mark.parametrize("offload", [None, 2])
+    @pytest.mark.parametrize("prefetch", [False, True])
+    @pytest.mark.parametrize("failure", [False, True])
+    def test_interrupted_index_suffix_closes_readers_and_threads(
+        self, monkeypatch, tmp_path, offload, prefetch, failure
+    ):
+        from robo_orchard_lab.dataset.robot import dataset_ex
+
+        def build():
+            return DataLoader(
+                DictIterableDataset(
+                    [TrackedItem(rows=128)],
+                    seed=42,
+                    offload_num_batches=offload,
+                    offload_dir=str(tmp_path),
+                    shuffle=ShuffleConfig(
+                        shuffle=True, chunk_size=2 if prefetch else None
+                    ),
+                ),
+                batch_size=1,
+            )
+
+        original = build()
+        iterator = iter(original)
+        next(iterator)
+        snapshot = original.state_dict()
+        iterator.close()
+        prefetchers = []
+        create_prefetch = dataset_ex.create_prefetch_iterator
+
+        def track_prefetch(*args, **kwargs):
+            iterator = create_prefetch(*args, **kwargs)
+            prefetchers.append(iterator)
+            return iterator
+
+        monkeypatch.setattr(
+            dataset_ex, "create_prefetch_iterator", track_prefetch
+        )
+        if failure:
+
+            def fail_read(reader, index):
+                raise RuntimeError("index suffix failure")
+
+            monkeypatch.setattr(TrackedReader, "__getitem__", fail_read)
+        restored = build()
+        restored.load_state_dict(snapshot)
+        iterator = iter(restored)
+        try:
+            if failure:
+                with pytest.raises(RuntimeError, match="index suffix failure"):
+                    next(iterator)
+            else:
+                next(iterator)
+        finally:
+            iterator.close()
+        assert TrackedReader.live == 0
+        for iterator in prefetchers:
+            thread = iterator._producer_thread
+            assert thread is None or not thread.is_alive()
+
+    def test_reopened_index_suffix_reuses_offload_base_cache(
+        self, monkeypatch, tmp_path
+    ):
+        anchors = [19, 2, 17, 4, 15, 6, 13, 8, 11, 0, 9, 12]
+        IndiceTable(anchors).save_to_file(str(tmp_path / "selection.arrow"))
+
+        def build():
+            return DataLoader(
+                DictIterableDataset(
+                    [
+                        TrackedItem(
+                            rows=20, root=str(tmp_path), split="selection"
+                        )
+                    ],
+                    offload_num_batches=2,
+                    offload_dir=str(tmp_path),
+                ),
+                batch_size=1,
+            )
+
+        original = build()
+        iterator = iter(original)
+        next(iterator)
+        state = original.state_dict()
+        iterator.close()
+
+        def rebuild_forbidden(item, shard_config):
+            raise AssertionError("offload base should already be cached")
+
+        monkeypatch.setattr(TrackedItem, "create_dataset", rebuild_forbidden)
+        restored = build()
+        restored.load_state_dict(state)
+        assert [batch["row"].item() for batch in restored] == anchors[1:]
+        assert TrackedReader.live == 0

@@ -115,11 +115,7 @@ class TestMixtureStrategyRecovery:
         )
         restored = self.build(offload=offload)
         restored.load_state_dict(state)
-        if offload:
-            with pytest.warns(UserWarning, match="replaying"):
-                actual = [batch.tolist() for batch in restored]
-        else:
-            actual = [batch.tolist() for batch in restored]
+        actual = [batch.tolist() for batch in restored]
         assert actual == expected[2:]
 
     @pytest.mark.parametrize(
@@ -352,17 +348,13 @@ class TestLoaderResume:
                 iterator.close()
             fast = prefetch_factor == 1
             assert state["recovery"]["strategy"] == (
-                "worker_prefix" if fast else "batch_replay"
+                "worker_prefix" if fast else "index"
             )
             assert state["recovery"]["accuracy"] == (
                 "worker_local" if fast else "unknown"
             )
             restored.load_state_dict(state)
-            if fast:
-                suffix = list(restored)
-            else:
-                with pytest.warns(UserWarning, match="replaying"):
-                    suffix = list(restored)
+            suffix = list(restored)
             values = [value for batch in suffix for value in batch.tolist()]
             assert len(suffix) == 19
             assert len(values) == len(set(values)) == 57
@@ -1030,7 +1022,10 @@ class TestLoaderResume:
         )
         assert resumed.state_dict()["recovery"]["accuracy"] == "unknown"
 
-    def test_offload_restoration_replays_actual_batches(self, tmp_path):
+    @pytest.mark.parametrize("legacy_snapshot", [False, True])
+    def test_offload_restoration_automatically_skips_indices(
+        self, tmp_path, legacy_snapshot
+    ):
         def build():
             return DataLoader(
                 DictIterableDataset(
@@ -1049,12 +1044,19 @@ class TestLoaderResume:
         prefix = [next(iterator).tolist() for _ in range(4)]
         state = original.state_dict()
         iterator.close()
+        if legacy_snapshot:
+            state["recovery"] = {
+                "strategy": "batch_replay",
+                "accuracy": "unknown",
+                "reason": "offload or sample prefetch requires replay",
+            }
         resumed = build()
         resumed.load_state_dict(state)
-        with pytest.warns(UserWarning, match="replaying"):
-            suffix = [batch.tolist() for batch in resumed]
+        assert resumed.state_dict()["recovery"]["strategy"] == "index"
+        assert resumed.state_dict()["recovery"]["accuracy"] == "unknown"
+        suffix = [batch.tolist() for batch in resumed]
         assert prefix + suffix == expected
-        assert resumed.state_dict()["recovery"]["strategy"] == "batch_replay"
+        assert resumed.state_dict()["recovery"]["strategy"] == "index"
 
     def test_replay_fails_if_saved_prefix_exceeds_source(self):
         def build():
@@ -1100,8 +1102,8 @@ class TestLoaderResume:
         assert later["recovery"]["accuracy"] == "unknown"
         again = build(1)
         again.load_state_dict(later)
-        with pytest.warns(UserWarning, match="replaying"):
-            list(again)
+        assert again.state_dict()["recovery"]["strategy"] == "worker_prefix"
+        list(again)
         assert again.state_dict()["recovery"]["accuracy"] == "unknown"
 
     def test_changed_generator_alias_is_accepted_for_replay(self):
@@ -1450,3 +1452,86 @@ class TestLoaderResume:
         assert source.reads == [
             value for batch in prefix + suffix for value in batch
         ]
+
+
+@pytest.mark.parametrize("missing", ["worker_items", "seed"])
+def test_incomplete_legacy_worker_metadata_falls_back_to_replay(missing):
+    def build():
+        return DataLoader(
+            DictIterableDataset(
+                [ArrayDatasetItem(data=list(range(12)))], seed=42
+            ),
+            batch_size=2,
+        )
+
+    source = build()
+    iterator = iter(source)
+    next(iterator)
+    snapshot = source.state_dict()
+    iterator.close()
+    snapshot["recovery"] = {
+        "strategy": "batch_replay",
+        "accuracy": "unknown",
+        "reason": "legacy replay snapshot",
+    }
+    snapshot[missing] = None
+    restored = build()
+    restored.load_state_dict(snapshot)
+    staged = restored.state_dict()
+    assert staged["recovery"]["strategy"] == "batch_replay"
+    # Re-saving before any read cannot turn absent origins into valid offsets.
+    final = build()
+    final.load_state_dict(staged)
+    with pytest.warns(UserWarning, match="replaying"):
+        assert [batch.tolist() for batch in final] == [
+            [i, i + 1] for i in range(2, 12, 2)
+        ]
+
+
+def test_changed_batch_layout_falls_back_to_replay():
+    source = DataLoader(
+        DictIterableDataset([ArrayDatasetItem(data=list(range(12)))], seed=42),
+        batch_size=2,
+    )
+    changed = DataLoader(
+        DictIterableDataset([ArrayDatasetItem(data=list(range(12)))], seed=42),
+        batch_size=3,
+    )
+    changed.load_state_dict(source.state_dict())
+    assert changed.state_dict()["recovery"]["strategy"] == "batch_replay"
+
+
+@pytest.mark.parametrize("offload", [None, 2])
+def test_default_resume_keeps_scalar_reads_lazy(monkeypatch, offload):
+    reads = []
+    read = ArrayDataset.__getitem__
+
+    def observe(dataset, index):
+        reads.append(index)
+        return read(dataset, index)
+
+    monkeypatch.setattr(ArrayDataset, "__getitem__", observe)
+
+    def build():
+        return DataLoader(
+            DictIterableDataset(
+                [ArrayDatasetItem(data=list(range(100)))],
+                offload_num_batches=offload,
+            ),
+            batch_size=1,
+        )
+
+    original = build()
+    iterator = iter(original)
+    next(iterator)
+    state = original.state_dict()
+    iterator.close()
+    reads.clear()
+    restored = build()
+    restored.load_state_dict(state)
+    iterator = iter(restored)
+    try:
+        assert next(iterator).tolist() == [1]
+        assert reads == [1]
+    finally:
+        iterator.close()

@@ -219,6 +219,7 @@ def _epoch_checkpoint_trainer(
     events,
     batches,
     resume=None,
+    data_resume_mode="checkpoint",
     max_epoch=None,
     max_step=None,
     fail_after_checkpoint=False,
@@ -229,6 +230,8 @@ def _epoch_checkpoint_trainer(
     save_when_loop_end=False,
     shuffle=False,
     generator=None,
+    momentum=0.0,
+    offload_num_batches=None,
 ):
     from robo_orchard_lab.pipeline.hooks.checkpoint import SaveCheckpointConfig
     from robo_orchard_lab.pipeline.hooks.validation import ValidationHookConfig
@@ -245,10 +248,12 @@ def _epoch_checkpoint_trainer(
         ),
     )
     model = SimpleModel()
-    optimizer = SGD(model.parameters(), lr=0.01)
+    optimizer = SGD(model.parameters(), lr=0.01, momentum=momentum)
     dataset = (
         DictIterableDataset(
-            [ArrayDatasetItem(data=list(range(dataset_size)))], seed=42
+            [ArrayDatasetItem(data=list(range(dataset_size)))],
+            seed=42,
+            offload_num_batches=offload_num_batches,
         )
         if lab_loader
         else ArrayDataset(list(range(dataset_size)))
@@ -300,6 +305,10 @@ def _epoch_checkpoint_trainer(
         )
         + [observer],
         resume_from=(
-            ResumeCheckpointConfig(resume_from=str(resume)) if resume else None
+            ResumeCheckpointConfig(
+                resume_from=str(resume), data_resume_mode=data_resume_mode
+            )
+            if resume
+            else None
         ),
     )

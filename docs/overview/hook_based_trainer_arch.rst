@@ -140,6 +140,25 @@ Its data order and position may differ. An unfinished accumulation window in a
 native checkpoint is restarted with a warning; its uncheckpointed gradients
 are not recovered. Trainer/data recovery excludes DeepSpeed/FSDP, node-local
 checkpoints, and external stateful loaders; native saving remains available.
+To skip prefix replay explicitly, pass
+``ResumeCheckpointConfig(resume_from=path, data_resume_mode="epoch_start")``.
+The trainer keeps the saved epoch and global progress and starts at the first
+batch of that epoch. Model, optimizer, scheduler and training RNG still load
+from the checkpoint. Previously processed samples can be trained on again.
+For a seeded ``DictIterableDataset`` with matching data/worker layout and
+saved per-worker consumption counts, the loader automatically skips historical
+payload reads. Ordinary configurations use worker-prefix recovery. Sample
+prefetch and offload use index-only recovery, advancing mixture decisions,
+index plans and residency counters before opening payload readers. Prefetch
+buffers restart at the suffix, accepting changed order and possible boundary
+duplication or omission. Recovery remains marked with unknown accuracy.
+Normal offload resumes when payload reading begins. Index plans may use
+temporary files, and source counting still uses the item's metadata contract.
+No extra option is required in ``ResumeCheckpointConfig`` or standalone
+``loader.load_state_dict(state)`` calls. Old batch-replay snapshots also use
+the fast path when their saved worker metadata is sufficient. Otherwise the
+loader retains warned batch replay. Re-saving a recovered position never
+upgrades unknown accuracy to worker-local accuracy.
 Recovery capability is checked at every save. If a temporary limitation
 is removed, later saves can capture data recovery state again; an earlier
 native-only save does not permanently downgrade the running trainer.

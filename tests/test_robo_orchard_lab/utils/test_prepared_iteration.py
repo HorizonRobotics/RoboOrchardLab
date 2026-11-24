@@ -643,3 +643,69 @@ def test_capture_reads_current_sampling_seed_owner(monkeypatch, mode):
     assert state["seed"] == expected_seed
     assert sampler.generator is generator
     assert torch.equal(generator.get_state(), generator_state)
+
+
+def test_zero_position_restore_discards_previous_pending_training_rng(
+    monkeypatch, preserve_torch_rng
+):
+    from accelerate.state import AcceleratorState, GradientState, PartialState
+
+    for state in (AcceleratorState, PartialState, GradientState):
+        monkeypatch.setattr(state, "_shared_state", {})
+    accelerator = Accelerator(cpu=True)
+    loader = prepare_data_loader(
+        accelerator, DataLoader(torch.arange(8), batch_size=1)
+    )
+    saved = accelerate_utils._capture_prepared_loader_recovery(loader)
+    torch.manual_seed(17)
+    accelerate_utils._load_prepared_loader_recovery(
+        accelerator, loader, [saved], epoch=0, processed_batches=1
+    )
+    torch.manual_seed(29)
+    expected = torch.get_rng_state().clone()
+    accelerate_utils._load_prepared_loader_recovery(
+        accelerator, loader, [saved], epoch=0, processed_batches=0
+    )
+    with accelerate_utils.iterate_prepared_loader(
+        accelerator, loader, epoch=0
+    ) as session:
+        assert next(session).item() == 0
+    assert torch.equal(torch.get_rng_state(), expected)
+
+
+def test_missing_worker_snapshot_replays_instead_of_using_fresh_counts(
+    monkeypatch,
+):
+    from accelerate.state import AcceleratorState, GradientState, PartialState
+
+    for state in (AcceleratorState, PartialState, GradientState):
+        monkeypatch.setattr(state, "_shared_state", {})
+    accelerator = Accelerator(
+        cpu=True,
+        dataloader_config=DataLoaderConfiguration(dispatch_batches=False),
+    )
+    loader = prepare_data_loader(
+        accelerator,
+        LabDataLoader(
+            DictIterableDataset(
+                [_ManagedRngItem(data=list(range(8)))], offload_num_batches=2
+            ),
+            batch_size=1,
+        ),
+    )
+    with pytest.warns(UserWarning, match="no current DataLoader"):
+        accelerate_utils._load_prepared_loader_recovery(
+            accelerator,
+            loader,
+            [],
+            epoch=0,
+            processed_batches=2,
+        )
+    staged = loader.base_dataloader.state_dict()
+    assert staged["recovery"]["strategy"] == "batch_replay"
+    assert staged["worker_items"] is None
+    with pytest.warns(UserWarning, match="replaying"):
+        with accelerate_utils.iterate_prepared_loader(
+            accelerator, loader, epoch=0
+        ) as session:
+            assert [batch.item() for batch in session] == list(range(2, 8))

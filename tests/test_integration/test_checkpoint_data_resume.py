@@ -47,6 +47,7 @@ def _launch(
     in_order: bool = True,
     workers: int = 2,
     checkpoint: Path | None = None,
+    offload_num_batches: int | None = None,
 ) -> list[dict[str, Any]]:
     """Run two real ranks with a launcher-owned port and bounded teardown."""
     assert _RUNNER.is_file(), _RUNNER
@@ -101,6 +102,8 @@ def _launch(
     ]
     if checkpoint is not None:
         command.extend(("--checkpoint", str(checkpoint)))
+    if offload_num_batches is not None:
+        command.extend(("--offload-num-batches", str(offload_num_batches)))
 
     process = subprocess.Popen(
         command,
@@ -236,7 +239,7 @@ def test_two_rank_fresh_process_resume_preserves_delivery_frontier(
             assert prefetched <= later
             assert set(consumed).isdisjoint(later)
         else:
-            # Best-effort replay may change the suffix; it must say so.
+            # Best-effort recovery may change the suffix; it must say so.
             assert recovery["accuracy"] == "unknown"
             assert recovery["reason"]
 
@@ -455,3 +458,41 @@ def test_two_rank_standard_map_sampler_skips_consumed_prefix(
         assert {tuple(item) for item in consumed}.isdisjoint(
             _worker_reads(resume_dir, rank)
         )
+
+
+def test_two_rank_index_resume_skips_offload_payload_prefix(
+    PROJECT_ROOT: str, tmp_path: Path
+) -> None:
+    project = tmp_path / "project"
+    saved = _launch(
+        PROJECT_ROOT,
+        tmp_path / "save",
+        project,
+        "save",
+        offload_num_batches=2,
+    )
+    _assert_ok(saved)
+    resumed = _launch(
+        PROJECT_ROOT,
+        tmp_path / "resume",
+        project,
+        "resume_save",
+        checkpoint=_checkpoint_dir(project),
+        offload_num_batches=2,
+    )
+    _assert_ok(resumed)
+    for rank in (0, 1):
+        assert (
+            saved[rank]["end_loader_state"]["recovery"]["strategy"] == "index"
+        )
+        assert resumed[rank]["start_progress"] == saved[rank]["end_progress"]
+        assert (
+            resumed[rank]["start_loader_state"]["recovery"]["strategy"]
+            == "index"
+        )
+        assert resumed[rank]["end_progress"]["global_step"] == 4
+        consumed = {tuple(row) for row in saved[rank]["processor_calls"]}
+        reads = _worker_reads(tmp_path / "resume", rank)
+        assert reads
+        assert consumed.isdisjoint(reads)
+        assert resumed[rank]["end_loader_state"]["delivered_batches"] == 4

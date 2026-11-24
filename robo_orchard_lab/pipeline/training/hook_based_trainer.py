@@ -20,7 +20,7 @@ from collections.abc import (
     Iterable as IterableABC,
 )
 from contextlib import nullcontext
-from typing import Any, Iterable
+from typing import Any, Iterable, Literal
 
 import torch
 from accelerate import Accelerator
@@ -63,6 +63,7 @@ from robo_orchard_lab.utils.accelerate import (
     PreparedDataLoaderIteration,
     _configure_prepared_loader_recovery,
     _load_prepared_loader_recovery,
+    _preserve_training_rng_for_first_fetch,
     _set_prepared_loader_epoch,
     _warn_if_prepare_falls_back_to_slow_path,
     configure_data_loader_for_accelerate,
@@ -81,6 +82,7 @@ __all__ = [
     "HookBasedTrainer",
     "LRSchedulerFactory",
     "ResumeCheckpointConfig",
+    "DataResumeMode",
     "GradientClippingHookConfig",
     "ValidationHookConfig",
     "PipelineHookOrConfigType",
@@ -88,6 +90,7 @@ __all__ = [
 
 
 PipelineHookOrConfigType = PipelineHooksConfig | PipelineHooks
+DataResumeMode = Literal["checkpoint", "epoch_start"]
 LRSchedulerFactory = Callable[
     [torch.optim.Optimizer],
     torch.optim.lr_scheduler.LRScheduler,
@@ -109,6 +112,17 @@ class ResumeCheckpointConfig(Config):
 
     safe_serialization: bool = True
     """Retained for existing callers; Accelerate detects the saved format."""
+
+    data_resume_mode: DataResumeMode = "checkpoint"
+    """Data position applied by the trainer after loading the checkpoint.
+
+    ``checkpoint`` uses the saved position with the loader's automatic
+    recovery strategy. Sample prefetch/offload buffers can restart with
+    changed order and boundary coverage. ``epoch_start`` starts the saved
+    epoch at its first batch and resets its local counters, retaining the
+    global counters and loaded model, optimizer and scheduler state.
+    Previously seen samples in the epoch can be trained on again.
+    """
 
     def load_state(self, accelerator: Accelerator, **kwargs) -> None:
         """Restore native state, then normalize a registered trainer's phase.
@@ -530,23 +544,34 @@ class HookBasedTrainer:
                     UserWarning,
                 )
                 self.trainer_progress_state.reset_optimizer_step_window()
-            _load_prepared_loader_recovery(
-                accelerator,
-                self.dataloader,
-                self.trainer_progress_state.rank_states,
-                epoch=self.trainer_progress_state.epoch_id,
-                processed_batches=(
-                    self.trainer_progress_state.micro_step.epoch_step_id
-                ),
-            )
+            progress = self.trainer_progress_state
+            if resume_from.data_resume_mode == "epoch_start":
+                progress.reset_epoch_progress()
+                _preserve_training_rng_for_first_fetch(self.dataloader)
+                _set_prepared_loader_epoch(self.dataloader, progress.epoch_id)
+                logger.warning(
+                    "Restarting data at epoch %s start (global step %s); "
+                    "previously seen batches can be trained on again.",
+                    progress.epoch_id,
+                    progress.global_step_id,
+                    main_process_only=True,
+                )
+            else:
+                _load_prepared_loader_recovery(
+                    accelerator,
+                    self.dataloader,
+                    progress.rank_states,
+                    epoch=progress.epoch_id,
+                    processed_batches=progress.micro_step.epoch_step_id,
+                )
             logger.warning(
                 "LossTracker and MetricTracker aggregation state is not "
                 "restored from checkpoints; statistics spanning a resume "
                 "may contain only post-resume samples until their next reset.",
                 main_process_only=True,
             )
-            self._start_epoch = self.trainer_progress_state.epoch_id
-            self._start_step = self.trainer_progress_state.step_id
+            self._start_epoch = progress.epoch_id
+            self._start_step = progress.step_id
 
     def _get_hook_args(
         self,

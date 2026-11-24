@@ -414,6 +414,85 @@ def test_native_checkpoint_after_progress_replays_with_warning(
     assert final_batches == [3]
 
 
+@pytest.mark.parametrize("lab_loader", [False, True])
+def test_epoch_start_resume_restarts_data_and_preserves_training(
+    tmp_path, monkeypatch, lab_loader
+):
+    from accelerate.state import AcceleratorState, GradientState, PartialState
+
+    for state in (AcceleratorState, PartialState, GradientState):
+        monkeypatch.setattr(state, "_shared_state", {})
+    root = tmp_path / "checkpoints"
+    original = _epoch_checkpoint_trainer(
+        root,
+        lab_loader=lab_loader,
+        events=[],
+        batches=[],
+        max_step=6,
+        save_epoch_freq=None,
+        save_step_freq=6,
+        momentum=0.9,
+    )
+    original()
+
+    restarted_batches = []
+    restarted = _epoch_checkpoint_trainer(
+        root,
+        lab_loader=lab_loader,
+        events=[],
+        batches=restarted_batches,
+        resume=root / "checkpoint_0",
+        data_resume_mode="epoch_start",
+        max_step=7,
+        save_epoch_freq=None,
+        save_step_freq=7,
+        momentum=0.9,
+    )
+    progress = restarted.trainer_progress_state
+    assert (progress.epoch_id, progress.step_id, progress.global_step_id) == (
+        1,
+        0,
+        6,
+    )
+    assert (
+        progress.micro_step.epoch_step_id,
+        progress.micro_step.global_step_id,
+    ) == (
+        0,
+        6,
+    )
+    assert progress.rank_states == []
+    assert (
+        restarted.lr_scheduler.state_dict()
+        == original.lr_scheduler.state_dict()
+    )
+    torch.testing.assert_close(
+        restarted.optimizer.state_dict(), original.optimizer.state_dict()
+    )
+    torch.testing.assert_close(
+        restarted.model.state_dict(), original.model.state_dict()
+    )
+
+    restarted()
+    assert restarted_batches == [0]
+    assert (progress.step_id, progress.global_step_id) == (1, 7)
+
+    continued_batches = []
+    continued = _epoch_checkpoint_trainer(
+        root,
+        lab_loader=lab_loader,
+        events=[],
+        batches=continued_batches,
+        resume=root / "checkpoint_1",
+        max_step=8,
+        save_epoch_freq=None,
+        momentum=0.9,
+    )
+    continued()
+    assert continued_batches == [1]
+    assert continued.trainer_progress_state.global_step_id == 8
+
+
 def test_native_map_resume_can_save_before_any_new_batch(
     tmp_path, monkeypatch
 ):
@@ -601,3 +680,66 @@ def test_resume_config_resets_phase_only_after_full_load(
     else:
         config.load_state(accelerator)
         assert accelerator.step == 0
+
+
+def test_default_resume_from_offload_checkpoint_preserves_training(
+    tmp_path, monkeypatch
+):
+    from accelerate.state import AcceleratorState, GradientState, PartialState
+
+    for state in (AcceleratorState, PartialState, GradientState):
+        monkeypatch.setattr(state, "_shared_state", {})
+    root = tmp_path / "checkpoints"
+    original = _epoch_checkpoint_trainer(
+        root,
+        lab_loader=True,
+        events=[],
+        batches=[],
+        max_step=6,
+        save_epoch_freq=None,
+        save_step_freq=6,
+        offload_num_batches=2,
+    )
+    original()
+    state = torch.load(
+        root / "checkpoint_0/custom_checkpoint_0.pkl", weights_only=True
+    )
+    assert (
+        state["rank_states"][0]["loader_state"]["recovery"]["strategy"]
+        == "index"
+    )
+    batches = []
+    resumed = _epoch_checkpoint_trainer(
+        root,
+        lab_loader=True,
+        events=[],
+        batches=batches,
+        max_step=7,
+        save_epoch_freq=None,
+        save_step_freq=7,
+        offload_num_batches=2,
+        resume=root / "checkpoint_0",
+    )
+    progress = resumed.trainer_progress_state
+    assert (progress.epoch_id, progress.step_id, progress.global_step_id) == (
+        1,
+        2,
+        6,
+    )
+    resumed()
+    assert batches == [2]
+    assert progress.global_step_id == 7
+    final_batches = []
+    final = _epoch_checkpoint_trainer(
+        root,
+        lab_loader=True,
+        events=[],
+        batches=final_batches,
+        max_step=8,
+        save_epoch_freq=None,
+        offload_num_batches=2,
+        resume=root / "checkpoint_1",
+    )
+    final()
+    assert final_batches == [3]
+    assert final.trainer_progress_state.global_step_id == 8

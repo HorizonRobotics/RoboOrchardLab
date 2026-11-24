@@ -99,6 +99,7 @@ class _IterationSkip:
     """Remaining native yields to advance without materializing samples."""
 
     remaining: int
+    approximate: bool = False
 
 
 def _validate_skip_n_items(skip_n_items: int) -> None:
@@ -301,9 +302,9 @@ class _LoaderResumeRuntime:
                 or _uses_sample_prefetch(loader.dataset._shuffle, None)
             ):
                 return {
-                    "strategy": "batch_replay",
+                    "strategy": "index",
                     "accuracy": "unknown",
-                    "reason": "offload or sample prefetch requires replay",
+                    "reason": "sample buffers restart after index skipping",
                 }
             return {
                 "strategy": "worker_prefix",
@@ -413,37 +414,28 @@ class _LoaderResumeRuntime:
             return DEFAULT_SAMPLING_SEED
         return None
 
-    def _can_resume_worker_prefix(
-        self, loader: DataLoader, state: dict[str, Any]
-    ) -> bool:
-        """Check that the saved worker frontier is still reconstructible."""
-        offsets = state.get("worker_items")
-        return (
-            self._fresh_recovery(
-                loader,
-            )["strategy"]
-            == "worker_prefix"
-            and state.get("recovery", {}).get("strategy") == "worker_prefix"
-            and state.get("recovery", {}).get("accuracy") == "worker_local"
-            and state.get("layout")
-            == self._layout(
-                loader,
-            )
-            and isinstance(offsets, list)
-            and len(offsets) == max(loader.num_workers, 1)
-        )
-
     def _constrain_recovery(
         self, loader: DataLoader, state: dict[str, Any]
     ) -> dict[str, str]:
-        """Limit a saved capability to what the current loader supports."""
+        """Select a supported strategy without upgrading saved accuracy."""
         saved = state["recovery"]
-        strategy = saved["strategy"]
-        if strategy == "worker_prefix" and self._can_resume_worker_prefix(
-            loader, state
+        capability = self._fresh_recovery(loader)
+        offsets = state.get("worker_items")
+        if (
+            capability["strategy"] in {"worker_prefix", "index"}
+            and state.get("seed") is not None
+            and state["layout"] == self._layout(loader)
+            and isinstance(offsets, list)
+            and len(offsets) == max(loader.num_workers, 1)
         ):
-            return saved.copy()
-        if strategy == "batch_replay" and saved["accuracy"] == "unknown":
+            if saved["accuracy"] == "unknown":
+                capability["accuracy"] = "unknown"
+                capability["reason"] = capability["reason"] or saved["reason"]
+            return capability
+        if (
+            saved["strategy"] == "batch_replay"
+            and saved["accuracy"] == "unknown"
+        ):
             return saved.copy()
         return {
             "strategy": "batch_replay",
@@ -459,6 +451,8 @@ class _LoaderResumeRuntime:
         unchanged data, topology and iteration configuration. It does not
         preserve cross-worker delivery order or user processing state. Other
         iterable configurations report unknown accuracy and replay batches.
+        Sample prefetch and offload use index-only recovery with restarted
+        buffers and unknown accuracy. The loader selects the strategy.
         A loader with concurrent iterators has no unique recovery position.
         """
         if self._ambiguous_position or len(self._live_iterators()) > 1:
@@ -500,6 +494,9 @@ class _LoaderResumeRuntime:
         Active iterators are rejected. A kept persistent pool is closed before
         the next restoration so that its old worker dataset copies cannot use
         the newly loaded position.
+
+        Choose worker-prefix or index-only recovery from the available
+        worker metadata, falling back to batch replay when unavailable.
         """
         from robo_orchard_lab.dataset.robot.dataset_ex import (
             DictIterableDataset,
@@ -541,13 +538,13 @@ class _LoaderResumeRuntime:
         if (
             not isinstance(recovery, dict)
             or recovery.get("strategy")
-            not in {"worker_prefix", "batch_replay"}
+            not in {"worker_prefix", "batch_replay", "index"}
             or recovery.get("accuracy") not in {"worker_local", "unknown"}
             or not isinstance(recovery.get("reason"), str)
         ):
             raise ValueError("invalid DataLoader recovery capability")
         seed = state.get("seed")
-        if recovery["strategy"] == "worker_prefix" and seed is None:
+        if recovery["strategy"] in {"worker_prefix", "index"} and seed is None:
             raise ValueError("checkpoint lacks the managed sampling seed")
         if isinstance(loader.dataset, DictIterableDataset):
             if loader.dataset._shuffle.shuffle:
@@ -606,10 +603,9 @@ class _LoaderResumeRuntime:
             _close_dataloader_owner_resources(loader._dataloader)
             loader._dataloader = None
             loader._iterator = None
-        if isinstance(loader.dataset, DictIterableDataset):
-            if loader.dataset._sampling_seed is not None and seed is not None:
-                loader.dataset._sampling_seed = seed
-        elif isinstance(loader.dataset, IterableWithLenDataset):
+        if isinstance(
+            loader.dataset, (DictIterableDataset, IterableWithLenDataset)
+        ):
             if loader.dataset._sampling_seed is not None and seed is not None:
                 loader.dataset._sampling_seed = seed
         elif not isinstance(loader.dataset, TorchIterableDataset):
@@ -623,6 +619,9 @@ class _LoaderResumeRuntime:
         # An explicit generator remains caller-owned even if the source and
         # destination use different sampling modes. Report the current owner.
         state["seed"] = self._get_sampling_seed(loader)
+        if seed is None and state["seed"] is not None:
+            # A destination seed cannot identify the old worker offsets.
+            state["worker_items"] = None
         self._delivery_epoch = epoch
         self._pending_resume = state
         self._ambiguous_position = False
@@ -695,16 +694,15 @@ class _LoaderResumeRuntime:
         else:
             state["recovery"] = self._constrain_recovery(loader, state)
             offsets = state.get("worker_items")
-            fast = self._can_resume_worker_prefix(loader, state)
-            if fast:
-                restore_offsets = offsets.copy()
+            if state["recovery"]["strategy"] in {"worker_prefix", "index"}:
+                approximate = state["recovery"]["strategy"] == "index"
+                restore_offsets = [
+                    _IterationSkip(offset, approximate=approximate)
+                    for offset in offsets
+                ]
                 self._delivered_batches = state["delivered_batches"]
                 self._worker_items = offsets.copy()
-                self._recovery = {
-                    "strategy": "worker_prefix",
-                    "accuracy": "worker_local",
-                    "reason": "",
-                }
+                self._recovery = state["recovery"].copy()
             else:
                 replay_batches = state["delivered_batches"]
                 self._delivered_batches = 0

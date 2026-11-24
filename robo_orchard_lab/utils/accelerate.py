@@ -128,22 +128,29 @@ def _capture_prepared_loader_recovery(
     }
 
 
+def _preserve_training_rng_for_first_fetch(data_loader) -> None:
+    """Keep the loaded training RNG across the first data fetch."""
+    data_loader._lab_recovery["training_rng"] = (
+        random.getstate(),
+        np.random.get_state(),
+        torch.get_rng_state(),
+        torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+    )
+
+
 def _load_prepared_loader_recovery(
-    accelerator, data_loader, rank_states, *, epoch, processed_batches
+    accelerator,
+    data_loader,
+    rank_states,
+    *,
+    epoch,
+    processed_batches,
 ) -> None:
     """Stage per-rank data recovery without starting an iterator or workers."""
-    data_loader._lab_recovery["training_rng"] = (
-        (
-            random.getstate(),
-            np.random.get_state(),
-            torch.get_rng_state(),
-            torch.cuda.get_rng_state_all()
-            if torch.cuda.is_available()
-            else None,
-        )
-        if processed_batches > 0
-        else None
-    )
+    if processed_batches > 0:
+        _preserve_training_rng_for_first_fetch(data_loader)
+    else:
+        data_loader._lab_recovery["training_rng"] = None
     if rank_states and len(rank_states) != accelerator.num_processes:
         raise RuntimeError("Checkpoint rank topology does not match.")
     if rank_states:
@@ -165,6 +172,8 @@ def _load_prepared_loader_recovery(
             state = base.state_dict()
             state["epoch"] = epoch
             state["delivered_batches"] = processed_batches
+            # Fresh zero counts do not describe the missing historical state.
+            state["worker_items"] = None
             state["recovery"] = {
                 "strategy": "batch_replay",
                 "accuracy": "unknown",
