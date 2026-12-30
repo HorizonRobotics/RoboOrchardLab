@@ -34,7 +34,11 @@ from torch.utils.data import (
 from robo_orchard_lab.dataset.robot._prefetch import (
     close_iterators_best_effort,
 )
-from robo_orchard_lab.dataset.sampler import DEFAULT_SAMPLING_SEED
+from robo_orchard_lab.dataset.sampler import (
+    DEFAULT_SAMPLING_SEED,
+    ChunkedIndiceTable,
+    IndiceTableSampler,
+)
 
 
 def _bind_default_worker_generator(
@@ -327,6 +331,7 @@ class _LoaderResumeRuntime:
     def _layout(self, loader: DataLoader) -> dict[str, Any]:
         from robo_orchard_lab.dataset.robot.dataset_ex import (
             DictIterableDataset,
+            IterableWithLenDataset,
         )
         from robo_orchard_lab.dataset.robot.sampling_strategy import (
             DefaultMixtureSamplingStrategy,
@@ -343,10 +348,12 @@ class _LoaderResumeRuntime:
             "effective_batch_size": loader._effective_batch_size,
             "effective_drop_last": loader._effective_drop_last,
         }
+        chunk_size = None
         if (
             isinstance(loader.dataset, DictIterableDataset)
             and loader.dataset._shuffle.shuffle
         ):
+            chunk_size = loader.dataset._shuffle.chunk_size
             layout["sampling_strategy"] = (
                 loader.dataset.sampling_strategy.model_dump(mode="json")
             )
@@ -357,9 +364,26 @@ class _LoaderResumeRuntime:
                 layout["sampling_policy_version"] = (
                     "remaining-quota-initial-jitter-v1"
                 )
+        else:
+            samplers = (
+                (loader.dataset.indice_sampler,)
+                if isinstance(loader.dataset, IterableWithLenDataset)
+                else self._sampler_chain(loader)
+            )
+            for sampler in samplers:
+                if (
+                    isinstance(sampler, IndiceTableSampler)
+                    and sampler.shuffle
+                    and isinstance(sampler.table, ChunkedIndiceTable)
+                ):
+                    chunk_size = sampler.table.chunk_size
+                    break
+        if chunk_size is not None:
+            layout["chunk_shuffle"] = {"version": 1, "chunk_size": chunk_size}
         return layout
 
-    def _sampler_owner(self, loader: DataLoader) -> Any:
+    def _sampler_chain(self, loader: DataLoader) -> Iterator[Any]:
+        """Walk nested batch samplers independently of RNG ownership."""
         node = (
             loader.batch_sampler
             if loader.batch_sampler is not None
@@ -368,17 +392,21 @@ class _LoaderResumeRuntime:
         seen: set[int] = set()
         while node is not None and id(node) not in seen:
             seen.add(id(node))
-            if isinstance(node, torch.utils.data.Sampler) and (
-                hasattr(node, "generator")
-                or isinstance(node, torch.utils.data.SequentialSampler)
-            ):
-                return node
+            yield node
             nested = getattr(node, "batch_sampler", None)
             node = (
                 nested
                 if nested is not None
                 else getattr(node, "sampler", None)
             )
+
+    def _sampler_owner(self, loader: DataLoader) -> Any:
+        for node in self._sampler_chain(loader):
+            if isinstance(node, torch.utils.data.Sampler) and (
+                hasattr(node, "generator")
+                or isinstance(node, torch.utils.data.SequentialSampler)
+            ):
+                return node
         return None
 
     def _get_sampling_seed(self, loader: DataLoader) -> int | None:
@@ -546,9 +574,15 @@ class _LoaderResumeRuntime:
         seed = state.get("seed")
         if recovery["strategy"] in {"worker_prefix", "index"} and seed is None:
             raise ValueError("checkpoint lacks the managed sampling seed")
+        current_layout = self._layout(loader)
+        if state["layout"].get("chunk_shuffle") != current_layout.get(
+            "chunk_shuffle"
+        ):
+            raise ValueError(
+                "DataLoader chunk shuffle differs from the checkpoint."
+            )
         if isinstance(loader.dataset, DictIterableDataset):
             if loader.dataset._shuffle.shuffle:
-                current_layout = self._layout(loader)
                 if any(
                     state["layout"].get(key) != current_layout.get(key)
                     for key in (

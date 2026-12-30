@@ -61,7 +61,7 @@ from robo_orchard_lab.dataset.robot.sampling_strategy import (
     DefaultMixtureSamplingStrategyConfig,
     MixtureSamplingView,
 )
-from robo_orchard_lab.dataset.sampler import IndiceTable
+from robo_orchard_lab.dataset.sampler import ChunkedIndiceTable, IndiceTable
 
 __all__ = []
 
@@ -277,6 +277,67 @@ def consume_item(item, cache):
 
 
 class TestIterationSources:
+    @pytest.mark.parametrize("offload", [None, 2])
+    def test_item_builds_each_selected_plan_once(self, offload, tmp_path):
+        """Rank views, cache hits and recovery all use the item hook."""
+        calls = []
+
+        class CustomTable(ChunkedIndiceTable):
+            def shuffle(self, generator=None):
+                calls.append(self.to_pylist())
+                return super().shuffle(generator)
+
+        class Item(TrackedItem):
+            def create_iterable_dataset(self, view, **kwargs):
+                return IterableWithLenDataset(
+                    dataset=view.dataset,
+                    indices=CustomTable(
+                        view.indices, kwargs["shuffle"].chunk_size
+                    ),
+                    **kwargs,
+                )
+
+        anchors = [12, 0, 7, 3, 15, 6, 1, 18, 10, 8, 2, 16]
+        IndiceTable(anchors).save_to_file(str(tmp_path / "train.arrow"))
+        dataset = DictIterableDataset(
+            [Item(rows=20, root=str(tmp_path), split="train")],
+            shuffle=ShuffleConfig(shuffle=True, chunk_size=2),
+            offload_num_batches=offload,
+            offload_dir=str(tmp_path),
+            seed=42,
+        ).shard(2, 1)
+        loader = DataLoader(dataset, batch_size=1)
+        expected = anchors[6:]
+        for _ in range(2):
+            rows = [row for _, row in flatten(loader)]
+            assert sorted(rows) == sorted(expected)
+        iterator = iter(loader)
+        next(iterator)
+        state = loader.state_dict()
+        iterator.close()
+        assert state["recovery"]["strategy"] == "index"
+        loader.load_state_dict(state)
+        suffix = flatten(loader)
+        assert len(suffix) == len(expected) - 1
+        assert all(row in expected for _, row in suffix)
+        assert calls == [expected] * 3 + [list(range(len(expected)))]
+
+    @pytest.mark.parametrize("offload", [None, 2])
+    def test_item_hook_failure_closes_reader(self, offload, tmp_path):
+        class Item(TrackedItem):
+            def create_iterable_dataset(self, view, **kwargs):
+                assert TrackedReader.live == 1
+                raise RuntimeError("failed to build selected iterator")
+
+        dataset = DictIterableDataset(
+            [Item(rows=5)],
+            offload_num_batches=offload,
+            offload_dir=str(tmp_path),
+        )
+        with pytest.raises(RuntimeError, match="failed to build selected"):
+            next(iter(dataset))
+        assert TrackedReader.live == 0
+
     @pytest.mark.parametrize("offload", [False, True])
     def test_factory_keeps_readers_plans_and_rng_lazy(self, offload, tmp_path):
         cache = tmp_path / "cache"

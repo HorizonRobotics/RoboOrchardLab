@@ -234,6 +234,9 @@ print(
 # Shuffled data-position states record the strategy identity and scheduling
 # revision for compatibility checks. Legacy shuffled states without this
 # layout are rejected. Ordered states retain their earlier layout compatibility.
+# With chunked shuffle, the loader also checks the chunk width and shuffle
+# revision. Start a new run when upgrading from the per-chunk permutation
+# algorithm. The same seed now generates a different row order.
 #
 # Other loaders use Accelerate's batch skipping during trainer resume. For map
 # datasets this can skip sampler indices without reading old samples; iterable
@@ -253,6 +256,13 @@ print(
 # yields: samples, or dataset-side batches when batching is enabled. It does not
 # count optimizer steps. The separate ``iter(batch_size)`` batching interface
 # remains available.
+#
+# To specialize index storage, override ``DatasetItem.create_iterable_dataset``.
+# Use the supplied view after selection and rank sharding. During index
+# recovery its indices can be positions in a lazy view. Preserve the reader,
+# row order, generator consumption and worker sampling settings. The mixture
+# calls this method on both cache misses and hits. With offload it builds one
+# plan per worker and source per iteration, reused across reader residencies.
 #
 
 # %%
@@ -408,6 +418,13 @@ print(
 #         num_workers=4,
 #         use_dataset_side_batching=True,
 #     )
+#
+# With a chunk size, the default sampler keeps a permutation of the chunks
+# and gathers rows in batches. One seed per non-empty cycle drives a private
+# NumPy generator for independent within-chunk permutations. A partial cycle
+# can stop early without changing subsequent draws from the caller's stream.
+# The sampler gathers from the original Arrow batches. Temporary index plans
+# store up to 2,097,152 signed 64-bit indices per batch (16 MiB of payload).
 #
 # Each worker prepares its complete shuffled/resampled index plan before
 # dividing it into finite reader segments. With the default shuffled policy,

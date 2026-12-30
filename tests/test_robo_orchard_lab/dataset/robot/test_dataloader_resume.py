@@ -56,6 +56,7 @@ from robo_orchard_lab.dataset.robot.sampling_strategy import (
     MixtureSamplingStrategy,
     MixtureSamplingStrategyConfig,
 )
+from robo_orchard_lab.dataset.sampler import IndiceTableSampler
 
 
 class _RecoveryMixtureStrategy(MixtureSamplingStrategy):
@@ -126,6 +127,34 @@ class TestMixtureStrategyRecovery:
         state["layout"].pop(field)
         with pytest.raises(ValueError, match="sampling strategy differs"):
             self.build().load_state_dict(state)
+
+    @pytest.mark.parametrize("kind", ["mixture", "indexed", "map", "wrapped"])
+    def test_chunk_shuffle_requires_same_revision_and_width(self, kind):
+        def build(width):
+            shuffle = ShuffleConfig(shuffle=True, chunk_size=width)
+            if kind in ("map", "wrapped"):
+                sampler = IndiceTableSampler(
+                    12, shuffle=True, shuffle_chunk_size=width
+                )
+                if kind == "map":
+                    return DataLoader(list(range(12)), sampler=sampler)
+                batches = torch.utils.data.BatchSampler(sampler, 2, False)
+                batches.generator = torch.Generator()
+                return DataLoader(list(range(12)), batch_sampler=batches)
+            if kind == "mixture":
+                return self.build(shuffle=shuffle)
+            return DataLoader(
+                IterableWithLenDataset(list(range(12)), shuffle=shuffle)
+            )
+
+        state = build(4).state_dict()
+        build(4).load_state_dict(state)
+        for width in (None, 2):
+            with pytest.raises(ValueError, match="chunk shuffle differs"):
+                build(width).load_state_dict(state)
+        state["layout"].pop("chunk_shuffle")
+        with pytest.raises(ValueError, match="chunk shuffle differs"):
+            build(4).load_state_dict(state)
 
     def test_ordered_layout_keeps_existing_replay_format(self):
         expected = [batch.tolist() for batch in self.build(shuffle=False)]

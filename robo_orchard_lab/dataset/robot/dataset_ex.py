@@ -107,6 +107,7 @@ __all__ = [
 
 
 DatasetType = TypeVar("DatasetType", bound=TorchDataset)
+_ViewDatasetT = TypeVar("_ViewDatasetT", bound=TorchDataset)
 _TORCH_DATALOADER_INIT_SIGNATURE = inspect.signature(TorchDataLoader.__init__)
 _DEFAULT_VIRTUAL_GETITEMS_BATCH_SIZE = 32
 _DATASET_ITEM_NAME_SEGMENT_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]*")
@@ -732,12 +733,10 @@ class ShuffleConfig(Config):
 
     Args:
         shuffle (bool): Whether to shuffle the dataset indices.
-        chunk_size (int | None): The chunk size for the indices. If provided,
-            the indices will be split into chunks of the given size, and each
-            chunk will be treated as a unit for sharding. This can help reduce
-            the overhead of sharding when the dataset is very large. If None,
-            then no chunking will be done and the indices will be treated as
-            individual samples. Defaults to None.
+        chunk_size (int | None): Group adjacent indices within each worker
+            shard for locality. The default sampler permutes the chunks,
+            then shuffles rows independently within each chunk using a
+            private NumPy stream. None shuffles individual indices directly.
         prefetch_factor (int): The factor to determine the prefetch size for
             prefetching the dataset. The prefetch size will be calculated as
             `chunk_size * prefetch_factor` if `chunk_size` is provided, otherwise
@@ -1756,6 +1755,8 @@ class DatasetItem(DatasetItemNode, Generic[DatasetType], metaclass=ABCMeta):
 
     Override :meth:`get_index_cache_key` when the default configuration digest
     cannot describe the source's stable, unsharded row selection.
+    Override :meth:`create_iterable_dataset` to specialize iteration over
+    the selected view, including cached selections and index recovery.
     """
 
     class_type: ClassType[DatasetType]
@@ -1784,6 +1785,37 @@ class DatasetItem(DatasetItemNode, Generic[DatasetType], metaclass=ABCMeta):
         except BaseException as exc:
             close_iterators_best_effort([dataset], primary_exc=exc)
             raise
+
+    def create_iterable_dataset(
+        self,
+        view: DatasetWithIndices[_ViewDatasetT],
+        *,
+        shuffle: ShuffleConfig,
+        shard_kwargs: ShardConfig,
+        generator: torch.Generator | np.random.Generator | None,
+        batch_loader_kwargs: BatchLoaderConfig | None,
+        resample_ratio: float,
+    ) -> IterableWithLenDataset[_ViewDatasetT]:
+        """Build the source iterator configuration for a mixture.
+
+        The view already includes selection and rank sharding. Its indices
+        may address a lazy reader during recovery. Pass the reader through
+        unchanged and read source-specific settings from the item. Do not
+        open a reader or reapply the selection. The mixture owns the reader
+        and closes it even if construction fails.
+
+        Overrides may specialize index storage. Preserve the supplied reader,
+        worker sharding, row order, generator consumption, resampling and
+        batching. Offload calls this once to prepare the worker plan and
+        reuses that plan on subsequent reader opens.
+        """
+        return view.to_iterable_dataset(
+            shuffle=shuffle,
+            shard_kwargs=shard_kwargs,
+            generator=generator,
+            batch_loader_kwargs=batch_loader_kwargs,
+            resample_ratio=resample_ratio,
+        )
 
     def get_index_cache_key(self) -> str:
         """Return a stable key for this source's unsharded row selection.
@@ -3071,7 +3103,8 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
                     shard_config=self.shard_kwargs
                 )
             dataset = dataset_with_indices.dataset
-            iterable_dataset = dataset_with_indices.to_iterable_dataset(
+            iterable_dataset = data_item.create_iterable_dataset(
+                dataset_with_indices,
                 shuffle=self._shuffle,
                 shard_kwargs=self.shard_kwargs,
                 generator=self._generator,
@@ -3502,7 +3535,8 @@ class _OffloadCursor:
                         data_item, shard_kwargs
                     )
                 dataset = dataset_with_indices.dataset
-                iterable_dataset = dataset_with_indices.to_iterable_dataset(
+                iterable_dataset = data_item.create_iterable_dataset(
+                    dataset_with_indices,
                     shuffle=shuffle,
                     shard_kwargs=shard_kwargs,
                     generator=generator,
